@@ -8,9 +8,13 @@
 #include "Editor.h"
 #include "EditorAssetLibrary.h"
 #include "Framework/Notifications/NotificationManager.h"
+#include "HAL/PlatformFileManager.h"
+#include "Interfaces/IPluginManager.h"
 #include "Materials/MaterialFunction.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/Paths.h"
 #include "Subsystems/AssetEditorSubsystem.h"
+#include "UObject/SoftObjectPath.h"
 #include "Widgets/Images/SImage.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SBox.h"
@@ -48,6 +52,65 @@ namespace
 		Filter.bRecursivePaths = true;
 		Filter.ClassPaths.Add(UMaterialFunction::StaticClass()->GetClassPathName());
 		AssetRegistry->GetAssets(Filter, OutAssets);
+	}
+
+	FString GetLibraryContentDir()
+	{
+		const TSharedPtr<IPlugin> Plugin = IPluginManager::Get().FindPlugin(TEXT("MaterialFunctionLibrary"));
+		return Plugin.IsValid()
+			? Plugin->GetContentDir()
+			: (FPaths::EnginePluginsDir() / TEXT("MaterialFunctionLibrary/Content"));
+	}
+
+	/**
+	 * Lists the library assets by walking the plugin content folder on disk. The asset registry is
+	 * cached per editor instance, so another project that adds/removes functions can leave a stale
+	 * view behind; the panel must not depend on it for the list.
+	 */
+	void QueryMaterialFunctionPackagesOnDisk(TArray<FString>& OutPackagePaths)
+	{
+		const FString ContentDir = GetLibraryContentDir();
+		const FString FunctionsDir = ContentDir / TEXT("Functions");
+
+		TArray<FString> Files;
+		FPlatformFileManager::Get().GetPlatformFile().FindFilesRecursively(Files, *FunctionsDir, TEXT(".uasset"));
+
+		for (FString File : Files)
+		{
+			FString Relative = File.Mid(ContentDir.Len());
+			Relative.ReplaceInline(TEXT("\\"), TEXT("/"));
+			if (Relative.StartsWith(TEXT("/")))
+			{
+				Relative.RightChopInline(1);
+			}
+			Relative.RemoveFromEnd(TEXT(".uasset"));
+			OutPackagePaths.Add(FString(TEXT("/MaterialFunctionLibrary/")) + Relative);
+		}
+	}
+
+	FAssetData ResolveAssetData(const FString& PackagePath)
+	{
+		if (PackagePath.IsEmpty())
+		{
+			return FAssetData();
+		}
+
+		const FString ObjectPath = PackagePath + TEXT(".") + FPaths::GetBaseFilename(PackagePath);
+		if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+		{
+			const FAssetData Found = AssetRegistry->GetAssetByObjectPath(FSoftObjectPath(ObjectPath));
+			if (Found.IsValid())
+			{
+				return Found;
+			}
+		}
+
+		// Not in this editor's registry yet (another project just wrote it): load it directly.
+		if (UObject* LoadedObject = UEditorAssetLibrary::LoadAsset(PackagePath))
+		{
+			return FAssetData(LoadedObject);
+		}
+		return FAssetData();
 	}
 }
 
@@ -157,8 +220,26 @@ void SMaterialFunctionLibraryPanel::RefreshList()
 		AssetRegistry->ScanPathsSynchronous({ LibraryRootPath }, /*bForceRescan=*/true);
 	}
 
+	// Refresh the registry as well (Content Browser drag/drop uses it), but build the list from the
+	// filesystem so every project shows exactly the same set of functions immediately.
+	if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+	{
+		AssetRegistry->ScanPathsSynchronous({ LibraryRootPath }, /*bForceRescan=*/true);
+	}
+
+	TArray<FString> PackagePaths;
+	QueryMaterialFunctionPackagesOnDisk(PackagePaths);
+
 	TArray<FAssetData> FoundAssets;
-	QueryMaterialFunctionsUnder(LibraryRootPath, FoundAssets);
+	for (const FString& PackagePath : PackagePaths)
+	{
+		const FAssetData AssetData = ResolveAssetData(PackagePath);
+		if (AssetData.IsValid() && IsMaterialFunctionAsset(AssetData))
+		{
+			FoundAssets.Add(AssetData);
+		}
+	}
+
 	FoundAssets.Sort([](const FAssetData& A, const FAssetData& B)
 	{
 		return A.AssetName.LexicalLess(B.AssetName);
@@ -171,6 +252,7 @@ void SMaterialFunctionLibraryPanel::RefreshList()
 	}
 
 	StatusText = FText::Format(LOCTEXT("StatusFormat", "{0} material functions in the library"), FText::AsNumber(Items.Num()));
+	UE_LOG(LogTemp, Log, TEXT("[MFLPanel] RefreshList: %d material functions from %d package(s) on disk"), Items.Num(), PackagePaths.Num());
 	if (ListView.IsValid())
 	{
 		ListView->RequestListRefresh();
