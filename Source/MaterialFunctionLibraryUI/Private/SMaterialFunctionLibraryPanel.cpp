@@ -1,4 +1,5 @@
 #include "SMaterialFunctionLibraryPanel.h"
+#include "MaterialFunctionLibraryDependencies.h"
 #include "MaterialFunctionLibraryDragDropOp.h"
 
 #include "AssetRegistry/IAssetRegistry.h"
@@ -147,6 +148,15 @@ FText SMaterialFunctionLibraryPanel::GetStatusText() const
 
 void SMaterialFunctionLibraryPanel::RefreshList()
 {
+	// The library lives in an engine plugin folder shared by every project. Other editors (or the
+	// same editor after another project imported a function) can change it on disk at any time, so
+	// force a re-scan of that content folder; otherwise newly added functions would stay invisible
+	// in this project until the editor is restarted.
+	if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+	{
+		AssetRegistry->ScanPathsSynchronous({ LibraryRootPath }, /*bForceRescan=*/true);
+	}
+
 	TArray<FAssetData> FoundAssets;
 	QueryMaterialFunctionsUnder(LibraryRootPath, FoundAssets);
 	FoundAssets.Sort([](const FAssetData& A, const FAssetData& B)
@@ -305,23 +315,16 @@ void SMaterialFunctionLibraryPanel::ImportDroppedAssets(const TArray<FAssetData>
 {
 	UEditorAssetLibrary::MakeDirectory(LibraryImportPath);
 
-	FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>("AssetTools");
-
-	int32 ImportedCount = 0;
+	// Copy the dropped functions together with every material function they call, and re-point the
+	// calls at the new library copies. Otherwise the imported function would keep referencing the
+	// original project paths and show "Unspecified Function" in other projects.
+	TArray<FString> SourcePaths;
 	for (const FAssetData& SourceAsset : Assets)
 	{
-		UObject* SourceObject = SourceAsset.GetAsset();
-		if (!SourceObject)
-		{
-			continue;
-		}
-
-		if (UObject* DuplicatedObject = AssetToolsModule.Get().DuplicateAsset(SourceAsset.AssetName.ToString(), LibraryImportPath, SourceObject))
-		{
-			UEditorAssetLibrary::SaveAsset(DuplicatedObject->GetPathName(), false);
-			++ImportedCount;
-		}
+		SourcePaths.Add(SourceAsset.GetObjectPathString());
 	}
+
+	const int32 ImportedCount = MaterialFunctionLibraryDeps::CopyWithDependencies(SourcePaths, LibraryImportPath, /*bLibraryDependenciesOnly=*/false);
 
 	RefreshList();
 
