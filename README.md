@@ -123,12 +123,6 @@ Source/MaterialFunctionLibraryUI/           界面插件 C++ 源码
 
 ---
 
-## 七、版权说明
-
-- 材质函数来自 OldWest 工程，部分可能源自 Megascans / 商城资源，
-  使用/再分发前请确认你有相应授权。
-- 插件图标为自制。
-
 ## License
 
 MIT（见 [LICENSE](LICENSE)）
