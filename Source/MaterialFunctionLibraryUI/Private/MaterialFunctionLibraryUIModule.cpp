@@ -10,6 +10,7 @@
 #include "Framework/MultiBox/MultiBoxBuilder.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "HAL/IConsoleManager.h"
+#include "HAL/PlatformFileManager.h"
 #include "Interfaces/IPluginManager.h"
 #include "Styling/SlateBrush.h"
 #include "Styling/SlateStyle.h"
@@ -114,6 +115,18 @@ void FMaterialFunctionLibraryUIModule::StartupModule()
 	ContentBrowserModule.GetAssetViewDragAndDropExtenders().Add(Extender);
 
 	UE_LOG(LogTemp, Log, TEXT("[MaterialFunctionLibraryUI] Module started. BaseDir=%s"), *BaseDir);
+
+	// Log how many function packages exist on disk so tests can compare projects.
+	{
+		const TSharedPtr<IPlugin> LibraryPlugin = IPluginManager::Get().FindPlugin(TEXT("MaterialFunctionLibrary"));
+		const FString LibraryContentDir = LibraryPlugin.IsValid() ? LibraryPlugin->GetContentDir() : FString();
+		if (!LibraryContentDir.IsEmpty())
+		{
+			TArray<FString> FunctionFiles;
+			FPlatformFileManager::Get().GetPlatformFile().FindFilesRecursively(FunctionFiles, *(LibraryContentDir / TEXT("Functions")), TEXT(".uasset"));
+			UE_LOG(LogTemp, Log, TEXT("[MFLPanel] Library disk packages: %d"), FunctionFiles.Num());
+		}
+	}
 }
 
 void FMaterialFunctionLibraryUIModule::RegisterMenus()
