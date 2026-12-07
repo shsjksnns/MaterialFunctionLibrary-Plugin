@@ -1,6 +1,7 @@
 #include "MaterialFunctionLibraryUIModule.h"
 
 #include "SMaterialFunctionLibraryPanel.h"
+#include "MaterialFunctionLibraryDependencies.h"
 #include "MaterialFunctionLibraryDragDropOp.h"
 
 #include "ContentBrowserDelegates.h"
@@ -65,8 +66,10 @@ namespace
 		}
 
 		const TSharedPtr<FMaterialFunctionLibraryDragDropOp> Operation = StaticCastSharedPtr<FMaterialFunctionLibraryDragDropOp>(Payload.DragDropOp);
-		UE_LOG(LogTemp, Log, TEXT("[MFLDrop] Copying %d asset(s) to %s"), Operation->PackagePaths.Num(), *DestinationFolder);
-		const int32 CopiedCount = MaterialFunctionLibraryDrop::CopyAssetsToFolder(Operation->PackagePaths, DestinationFolder);
+		UE_LOG(LogTemp, Log, TEXT("[MFLDrop] Copying %d asset(s) to %s (with material function dependencies)"), Operation->PackagePaths.Num(), *DestinationFolder);
+		// Copy the functions plus the material functions they call (from the library) and re-point the
+		// calls at the new local copies, so nothing ends up as "Unspecified Function".
+		const int32 CopiedCount = MaterialFunctionLibraryDeps::CopyWithDependencies(Operation->PackagePaths, DestinationFolder, /*bLibraryDependenciesOnly=*/true);
 
 		FNotificationInfo Info(FText::Format(
 			LOCTEXT("CopiedStatus", "Copied {0} material function(s) to {1}"),
