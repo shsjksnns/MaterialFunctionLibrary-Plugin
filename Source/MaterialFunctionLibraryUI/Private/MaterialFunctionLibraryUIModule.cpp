@@ -138,6 +138,14 @@ void FMaterialFunctionLibraryUIModule::RegisterMenus()
 
 void FMaterialFunctionLibraryUIModule::OpenLibraryWindow()
 {
+	// Reuse the already opened panel instead of creating duplicates on every toolbar click.
+	if (LibraryWindow.IsValid())
+	{
+		LibraryWindow.Pin()->ShowWindow();
+		LibraryWindow.Pin()->BringToFront(true);
+		return;
+	}
+
 	TSharedRef<SWindow> Window = SNew(SWindow)
 		.Title(LOCTEXT("LibraryWindowTitle", "Material Function Library"))
 		.ClientSize(FVector2D(560.f, 700.f))
@@ -146,9 +154,27 @@ void FMaterialFunctionLibraryUIModule::OpenLibraryWindow()
 		.SizingRule(ESizingRule::UserSized);
 
 	Window->SetContent(SNew(SMaterialFunctionLibraryPanel));
+	Window->SetOnWindowClosed(FOnWindowClosed::CreateRaw(this, &FMaterialFunctionLibraryUIModule::HandleLibraryWindowClosed));
+	LibraryWindow = Window;
 
-	FSlateApplication::Get().AddWindow(Window);
+	// Attach the panel as a native child window of the editor main window: it stays above the
+	// editor (it cannot slip behind the viewport) and follows the editor when it is minimized.
+	TSharedPtr<SWindow> ParentWindow = FSlateApplication::Get().GetActiveTopLevelWindow();
+	if (ParentWindow.IsValid() && ParentWindow != Window)
+	{
+		FSlateApplication::Get().AddWindowAsNativeChild(Window, ParentWindow.ToSharedRef());
+	}
+	else
+	{
+		FSlateApplication::Get().AddWindow(Window);
+	}
+
 	Window->BringToFront(true);
+}
+
+void FMaterialFunctionLibraryUIModule::HandleLibraryWindowClosed(const TSharedRef<SWindow>& ClosedWindow)
+{
+	LibraryWindow.Reset();
 }
 
 void FMaterialFunctionLibraryUIModule::ShutdownModule()
