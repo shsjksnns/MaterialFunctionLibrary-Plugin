@@ -4,6 +4,7 @@
 #include "Modules/ModuleInterface.h"
 
 class FSlateStyleSet;
+class SWindow;
 
 /**
  * Editor module for the Material Function Library UI plugin.
@@ -19,6 +20,10 @@ public:
 private:
 	void RegisterMenus();
 	void OpenLibraryWindow();
+	void HandleLibraryWindowClosed(const TSharedRef<SWindow>& ClosedWindow);
+
+	/** The one panel window; reused on every toolbar click so it never goes behind the editor. */
+	TWeakPtr<SWindow> LibraryWindow;
 
 	TSharedPtr<FSlateStyleSet> StyleSet;
 };
