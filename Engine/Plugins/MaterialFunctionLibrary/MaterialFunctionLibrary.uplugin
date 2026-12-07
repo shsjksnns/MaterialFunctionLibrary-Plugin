@@ -1,0 +1,20 @@
+﻿{
+	"FileVersion": 3,
+	"Version": 2,
+	"VersionName": "1.2-content",
+	"FriendlyName": "Material Function Library",
+	"Description": "A shared material function library for the whole engine (content only). Material functions live under /MaterialFunctionLibrary/Functions and can be dragged into any material graph.",
+	"Category": "Materials",
+	"CreatedBy": "",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": true,
+	"EnabledByDefault": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": true,
+	"Modules": []
+}
+

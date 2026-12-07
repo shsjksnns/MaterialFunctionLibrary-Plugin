@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "Material Function Library UI",
+	"Description": "Adds a toolbar button in the level editor that opens the shared Material Function Library panel (engine-level, precompiled). Drag functions into the Content Browser to import copies into any project, or drop material functions from the Content Browser onto the panel to add copies to the library.",
+	"Category": "Materials",
+	"CreatedBy": "",
+	"CreatedByURL": "",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"CanContainContent": false,
+	"EnabledByDefault": true,
+	"IsBetaVersion": false,
+	"IsExperimentalVersion": false,
+	"Installed": true,
+	"Modules": [
+		{
+			"Name": "MaterialFunctionLibraryUI",
+			"Type": "Editor",
+			"LoadingPhase": "PostEngineInit"
+		}
+	]
+}

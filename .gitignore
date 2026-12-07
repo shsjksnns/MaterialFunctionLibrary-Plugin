@@ -1,0 +1,7 @@
+# Build artifacts
+Intermediate/
+Saved/
+Binaries/*.pdb
+*.VC.db
+*.VC.opendb
+.vs/
