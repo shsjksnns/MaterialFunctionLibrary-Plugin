@@ -483,32 +483,46 @@ void SMaterialFunctionLibraryPanel::ImportDroppedAssets(const TArray<FAssetData>
 		return;
 	}
 
-	// Which functions does the dropped content call that the library does not have yet?
-	const TArray<FString> Dependencies = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies(SourcePaths);
+	// Which functions does the dropped content call?
 	TArray<FString> MissingDependencies;
-	for (const FString& Dependency : Dependencies)
-	{
-		if (!MaterialFunctionLibraryDeps::LibraryHasAssetNamed(FPaths::GetBaseFilename(Dependency)))
-		{
-			MissingDependencies.Add(Dependency);
-		}
-	}
-
-	if (MissingDependencies.Num() == 0)
+	TArray<FString> ExistingDependencies;
+	const bool bHasDependencies = CollectImportDependencies(SourcePaths, MissingDependencies, ExistingDependencies);
+	if (!bHasDependencies)
 	{
 		FinishImport(SourcePaths);
 		return;
 	}
 
-	// Defer the modal prompt out of Slate's drop handling; a dialog here leaves the drag state
-	// stuck and later drops are ignored.
+	UE_LOG(LogTemp, Log, TEXT("[MFLImport] Dependencies missing=%d existing=%d - prompting"),
+		MissingDependencies.Num(), ExistingDependencies.Num());
 	PendingImportPaths = SourcePaths;
 	PendingMissingDependencies = MissingDependencies;
+	PendingExistingDependencies = ExistingDependencies;
 	if (!ImportPromptTickerHandle.IsValid())
 	{
 		ImportPromptTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
 			FTickerDelegate::CreateSP(this, &SMaterialFunctionLibraryPanel::TickProcessPendingImport), 0.0f);
 	}
+}
+
+bool SMaterialFunctionLibraryPanel::CollectImportDependencies(const TArray<FString>& SourcePaths,
+	TArray<FString>& OutMissing, TArray<FString>& OutExisting) const
+{
+	OutMissing.Reset();
+	OutExisting.Reset();
+	const TArray<FString> Dependencies = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies(SourcePaths);
+	for (const FString& Dependency : Dependencies)
+	{
+		if (MaterialFunctionLibraryDeps::LibraryHasAssetNamed(FPaths::GetBaseFilename(Dependency)))
+		{
+			OutExisting.Add(Dependency);
+		}
+		else
+		{
+			OutMissing.Add(Dependency);
+		}
+	}
+	return Dependencies.Num() > 0;
 }
 
 void SMaterialFunctionLibraryPanel::ImportSelectedFromContentBrowser()
@@ -542,20 +556,33 @@ bool SMaterialFunctionLibraryPanel::TickProcessPendingImport(float DeltaSeconds)
 {
 	ImportPromptTickerHandle.Reset();
 
+	const FString MissingList = PendingMissingDependencies.Num() > 0
+		? MaterialFunctionLibraryDeps::DescribeAssetNames(PendingMissingDependencies)
+		: FString(TEXT("（无）"));
+	const FString ExistingList = PendingExistingDependencies.Num() > 0
+		? MaterialFunctionLibraryDeps::DescribeAssetNames(PendingExistingDependencies)
+		: FString(TEXT("（无）"));
+
+	const FText Message = FText::Format(
+		LOCTEXT("DependencyPromptImport", "选中的材质函数套用了以下函数。\n\n缺少、将一起添加：\n  - {0}\n\n已在库中（跳过）：\n  - {1}\n\n是否一起添加缺少的函数？\n（选择“否”只添加选中的函数，套用处会显示 Unspecified Function）"),
+		FText::FromString(MissingList), FText::FromString(ExistingList));
+
 	TArray<FString> ToCopy = PendingImportPaths;
 	if (PendingMissingDependencies.Num() > 0)
 	{
-		const FText Message = FText::Format(
-			LOCTEXT("DependencyPromptImport", "选中的材质函数套用了以下函数，但插件库中还没有：\n  - {0}\n\n是否把它们一起添加到库？\n（选择“否”则只添加选中的函数，之后套用处会显示 Unspecified Function）"),
-			FText::FromString(MaterialFunctionLibraryDeps::DescribeAssetNames(PendingMissingDependencies)));
 		if (FMessageDialog::Open(EAppMsgType::YesNo, Message) == EAppReturnType::Yes)
 		{
 			ToCopy.Append(PendingMissingDependencies);
 		}
 	}
+	else
+	{
+		FMessageDialog::Open(EAppMsgType::Ok, Message);
+	}
 
 	PendingImportPaths.Reset();
 	PendingMissingDependencies.Reset();
+	PendingExistingDependencies.Reset();
 	FinishImport(ToCopy);
 	return false;
 }
@@ -591,6 +618,49 @@ bool SMaterialFunctionLibraryPanel::TickSelfTest(float DeltaSeconds)
 	const FString Mode = SelfTestMode;
 	const TArray<FString> WatchedNames = { TEXT("323232"), TEXT("2323232") };
 	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] running mode='%s'"), *Mode);
+
+	if (Mode == TEXT("promptcheck"))
+	{
+		TArray<FString> ProjectA = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("323232") });
+		ProjectA.Sort([](const FString& Left, const FString& Right)
+		{
+			return Left.Contains(TEXT("DepTest")) && !Right.Contains(TEXT("DepTest"));
+		});
+		const TArray<FString> ProjectB = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("2323232") });
+
+		if (ProjectA.Num() > 0 && ProjectB.Num() > 0)
+		{
+			MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("323232"), TEXT("2323232") });
+			TArray<FString> Missing;
+			TArray<FString> Existing;
+			bool bPrompt = CollectImportDependencies({ ProjectA[0] }, Missing, Existing);
+			UE_LOG(LogTemp, Log, TEXT("[MFLPrompt] initial: prompt=%d missing=%d existing=%d"), bPrompt ? 1 : 0, Missing.Num(), Existing.Num());
+
+			// First add: user answers "yes", so the dependency is imported too.
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectA[0] }, LibraryImportPath);
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectB[0] }, LibraryImportPath);
+			Missing.Reset();
+			Existing.Reset();
+			bPrompt = CollectImportDependencies({ ProjectA[0] }, Missing, Existing);
+			UE_LOG(LogTemp, Log, TEXT("[MFLPrompt] afterAdd: prompt=%d missing=%d existing=%d"), bPrompt ? 1 : 0, Missing.Num(), Existing.Num());
+
+			// Delete through the panel path (cascades the unused dependency).
+			MaterialFunctionLibraryDeps::DeleteLibraryFunctionWithUnusedDependencies(TEXT("323232"));
+			Missing.Reset();
+			Existing.Reset();
+			bPrompt = CollectImportDependencies({ ProjectA[0] }, Missing, Existing);
+			UE_LOG(LogTemp, Log, TEXT("[MFLPrompt] afterDelete: prompt=%d missing=%d existing=%d"), bPrompt ? 1 : 0, Missing.Num(), Existing.Num());
+
+			// Second add.
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectA[0] }, LibraryImportPath);
+			Missing.Reset();
+			Existing.Reset();
+			bPrompt = CollectImportDependencies({ ProjectA[0] }, Missing, Existing);
+			UE_LOG(LogTemp, Log, TEXT("[MFLPrompt] secondAdd: prompt=%d missing=%d existing=%d"), bPrompt ? 1 : 0, Missing.Num(), Existing.Num());
+		}
+		RefreshList();
+		return false;
+	}
 
 	if (Mode == TEXT("staletest"))
 	{

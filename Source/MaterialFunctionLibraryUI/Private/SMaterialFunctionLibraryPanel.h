@@ -38,6 +38,7 @@ private:
 	void HandleDoubleClick(TSharedPtr<FAssetData> Item);
 	void RemoveFromLibrary(const TSharedPtr<FAssetData>& Item);
 	void ImportDroppedAssets(const TArray<FAssetData>& Assets);
+	bool CollectImportDependencies(const TArray<FString>& SourcePaths, TArray<FString>& OutMissing, TArray<FString>& OutExisting) const;
 	void ImportSelectedFromContentBrowser();
 	void FinishImport(const TArray<FString>& AssetPaths);
 	bool TickProcessPendingImport(float DeltaSeconds);
@@ -56,5 +57,6 @@ private:
 	FString SelfTestMode;
 	TArray<FString> PendingImportPaths;
 	TArray<FString> PendingMissingDependencies;
+	TArray<FString> PendingExistingDependencies;
 	FTSTicker::FDelegateHandle ImportPromptTickerHandle;
 };
