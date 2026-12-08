@@ -12,17 +12,39 @@ Because both plugins live in `Engine/Plugins`, **every project that uses this en
 same library** — functions added from project A are available in project B, without copying the
 plugin into each project.
 
-## Requirements
+## Requirements & portability
 
-* Unreal Engine 5.8.4 (Installed / Launcher build) — the editor plugin ships as a precompiled DLL,
-  so no project-level C++ compilation is required.
-* Windows x64.
+| Item | Detail |
+|---|---|
+| Engine version | **Unreal Engine 5.8.4** (Installed / Launcher build). The UI plugin is a **precompiled Win64 DLL**, so no project C++ compilation is needed. |
+| Platform | Windows x64 only (the shipped binary). The source in `Source/` can be rebuilt for other platforms/engines. |
+| Installation scope | **Engine-level.** Both plugins are copied to `<UE_5.8>\Engine\Plugins\`. Put them in a project's `Plugins/` folder instead and the library becomes project-local (only that project sees it). |
+| Write permission | The engine `Engine\Plugins` folder must be writable — the panel copies and deletes real `.uasset` files there. Locked/read-only engine installs (some studio setups) need an admin copy step. |
+| Version binding | Baking the plugin into a different engine version requires rebuilding the module (`Build.cs` provided); the precompiled DLL is version-specific. A version mismatch shows up as the module failing to load. |
+| Multiple editors | Several editors can use the same library at once. The panel watches the folder and refreshes within ~2 s. Deleting an asset that another editor currently has loaded may be refused by Windows; the panel reports it — close that editor and retry. |
+| Project packaging | The library content lives in an engine plugin. As with any engine plugin asset referenced by a project material, it must be cooked for packaged builds; unreferenced library functions are not cooked. |
+
+## Why a panel at all?
+
+Unreal already has a **Material Function Library palette** inside the Material Editor: it lists
+loaded functions and functions found through the Content Browser database
+([official docs](https://dev.epicgames.com/documentation/unreal-engine/unreal-engine-material-functions-overview?application_version=5.3)).
+So "a function is visible in the palette" is a built-in engine feature — this plugin does not replace
+it, it adds the *management* layer the palette does not provide.
+
+| Capability | Built-in palette | This plugin |
+|---|---|---|
+| Function visible across projects | Yes, if the asset lives in shared/engine content | Yes — engine plugin content |
+| Collect functions from a project into a shared library | Manual copy / Migrate, create a content plugin by hand | Select in Content Browser → **Add Selected**, or drag onto the panel |
+| Pull a function back into a project | Manual copy / Migrate | Drag a row into a Content Browser folder |
+| Nested function handling | None — a missing call target becomes *Unspecified Function* | Every add asks about missing dependencies; delete cleans up unused ones |
+| Name collisions | Manual rename | Same name is replaced / reused, no `_1`, `_2` copies |
+| Cross-editor consistency | None | Panel auto-refreshes within ~2 s |
 
 ## Installation
 
 1. Copy `Engine/Plugins/MaterialFunctionLibrary` and `Engine/Plugins/MaterialFunctionLibraryUI`
-   into your engine's `Engine/Plugins` folder:
-   `<UE_5.8>\Engine\Plugins\`.
+   into your engine's `Engine/Plugins` folder: `<UE_5.8>\Engine\Plugins\`.
 2. Restart the editor.
 3. Open the panel with any of:
    * the toolbar icon,
@@ -46,14 +68,33 @@ Notes:
 
 * Adding a function that is already in the library **reuses** the existing entry — no `_1`, `_2`
   duplicates are created. Leftover numeric-suffix copies of the same function are cleaned up.
-* When a function calls other material functions that the library does not contain yet, the panel
-  asks whether to add those dependencies too (for drag-in and drag-out). The question is repeated
-  every time, because removing a function also removes the dependencies it brought in that nothing
-  else uses.
+* When a function calls other material functions, the panel **always** asks, listing the two groups:
+  *dependencies that are missing and will be copied together*, and *dependencies already in the
+  library (skipped)*. The question is repeated every time, so it does not disappear after the first
+  import.
 * Copying out to a folder that already has the same function **replaces** it instead of creating a
-  suffixed copy, and the new asset shows up in the Content Browser immediately.
-* Removing a row deletes the real `.uasset` from the plugin folder (and refreshes the Content
-  Browser). If another editor has the file open, the panel reports it — close that editor and retry.
+  suffixed copy, and the new asset shows up in the Content Browser immediately (the panel triggers an
+  asset-registry rescan).
+* Removing a row deletes the real `.uasset` from the plugin folder, removes dependencies it brought
+  in that nothing else references, and refreshes the Content Browser. If another editor has the file
+  open, the panel reports it — close that editor and retry.
+
+## Known limitations / roadmap
+
+* Deletion is global and not routed through the editor undo stack — a trash folder (recoverable
+  delete) is the next planned improvement.
+* No categories, search, thumbnails or favourites yet; the list is sorted by asset name.
+* No author/version/changelog metadata on library entries, and no manifest for version control.
+* Cross-project reference checks only see the currently running editor's asset registry; a project
+  that is not open is not analysed.
+* Precompiled binary is Windows x64 / UE 5.8.4 only.
+
+## 中文速览
+
+* **定位**：官方材质编辑器里的"材质函数库"调色板只是"显示"；本插件补的是"管理"——把项目里的函数收进引擎级共享库、从库里拖回项目、处理连带函数、避免重名副本。
+* **可移植性**：插件放在引擎 `Engine\Plugins` 下，所以对使用同一引擎构建的所有项目生效；放到某个项目的 `Plugins` 下就只对该项目生效。
+* **环境要求**：UE 5.8.4、Windows x64、引擎目录可写；换引擎版本需要重新编译模块（源码已附）。
+* **注意**：删除是全局且不可撤销的（后续计划加回收站）；跨项目引用检查只覆盖当前打开的项目。
 
 ## Project layout
 
