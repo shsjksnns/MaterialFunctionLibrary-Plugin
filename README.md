@@ -96,6 +96,14 @@ Notes:
 * **环境要求**：UE 5.8.4、Windows x64、引擎目录可写；换引擎版本需要重新编译模块（源码已附）。
 * **注意**：删除是全局且不可撤销的（后续计划加回收站）；跨项目引用检查只覆盖当前打开的项目。
 
+## Support / 赞助
+
+If this plugin saves you time, you can buy me a coffee via Alipay (scan the QR code):
+
+如果这个插件帮到了你，欢迎用支付宝扫码支持一下（打开支付宝 → 扫一扫）：
+
+<img src="Docs/Sponsor/Alipay-QR.jpg" alt="Alipay sponsor QR code" width="280">
+
 ## Project layout
 
 ```
