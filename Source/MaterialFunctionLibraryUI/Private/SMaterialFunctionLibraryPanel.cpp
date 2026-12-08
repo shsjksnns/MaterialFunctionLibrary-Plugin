@@ -4,14 +4,22 @@
 
 #include "AssetRegistry/IAssetRegistry.h"
 #include "AssetToolsModule.h"
+#include "Containers/Ticker.h"
+#include "ContentBrowserDataDragDropOp.h"
+#include "ContentBrowserItem.h"
+#include "IContentBrowserSingleton.h"
 #include "DragAndDrop/AssetDragDropOp.h"
 #include "Editor.h"
 #include "EditorAssetLibrary.h"
 #include "Framework/Notifications/NotificationManager.h"
+#include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformMisc.h"
+#include "Input/DragAndDrop.h"
 #include "Interfaces/IPluginManager.h"
 #include "Materials/MaterialFunction.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/PackageName.h"
 #include "Misc/Paths.h"
 #include "Subsystems/AssetEditorSubsystem.h"
 #include "UObject/SoftObjectPath.h"
@@ -112,11 +120,34 @@ namespace
 		}
 		return FAssetData();
 	}
+
+	FString NormalizePackagePath(const FString& InPath)
+	{
+		FString Path = InPath;
+		int32 DotIndex = INDEX_NONE;
+		if (Path.FindLastChar(TEXT('.'), DotIndex))
+		{
+			Path = Path.Left(DotIndex);
+		}
+		return Path;
+	}
 }
 
 void SMaterialFunctionLibraryPanel::Construct(const FArguments& InArgs)
 {
 	RefreshList();
+	LastLibraryFingerprint = ComputeLibraryFingerprint();
+	AutoRefreshTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+		FTickerDelegate::CreateSP(this, &SMaterialFunctionLibraryPanel::TickAutoRefresh), 2.0f);
+
+	// Automated verification hook: runs deterministic checks when MFL_SELFTEST is set
+	// (values: "1" full cycle, "import"/"delete" cross-project scenarios). No effect in normal use.
+	SelfTestMode = FPlatformMisc::GetEnvironmentVariable(TEXT("MFL_SELFTEST"));
+	if (!SelfTestMode.IsEmpty())
+	{
+		FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateSP(this, &SMaterialFunctionLibraryPanel::TickSelfTest), 4.0f);
+	}
 
 	ChildSlot
 	[
@@ -143,6 +174,21 @@ void SMaterialFunctionLibraryPanel::Construct(const FArguments& InArgs)
 				SNew(STextBlock)
 				.Text(GetStatusText())
 				.Font(FCoreStyle::GetDefaultFontStyle("Bold", 11))
+			]
+
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.VAlign(VAlign_Center)
+			.Padding(0.f, 0.f, 6.f, 0.f)
+			[
+				SNew(SButton)
+				.Text(LOCTEXT("AddSelectedButton", "Add Selected"))
+				.ToolTipText(LOCTEXT("AddSelectedTooltip", "把内容浏览器中选中的材质函数添加到库（不依赖拖拽）"))
+				.OnClicked_Lambda([this]()
+				{
+					ImportSelectedFromContentBrowser();
+					return FReply::Handled();
+				})
 			]
 
 			+ SHorizontalBox::Slot()
@@ -350,7 +396,8 @@ FReply SMaterialFunctionLibraryPanel::HandleRowDragDetected(const TSharedPtr<FAs
 	{
 		if (Row.IsValid())
 		{
-			PackagePaths.Add(Row->GetObjectPathString());
+			// Package name (not object path): the drag carries a stable package identity.
+			PackagePaths.Add(Row->PackageName.ToString());
 		}
 	}
 
@@ -379,14 +426,36 @@ void SMaterialFunctionLibraryPanel::RemoveFromLibrary(const TSharedPtr<FAssetDat
 		return;
 	}
 
-	const FString AssetPath = Item->GetObjectPathString();
-	const bool bDeleted = UEditorAssetLibrary::DeleteAsset(AssetPath);
+	const FString AssetName = Item->AssetName.ToString();
+
+	// Warn when another project (or the current one) still references this function.
+	const TArray<FString> Referencers = MaterialFunctionLibraryDeps::CollectExternalReferencers({ AssetName });
+	if (Referencers.Num() > 0)
+	{
+		const FText Warning = FText::Format(
+			LOCTEXT("DeleteReferencedWarning", "该材质函数仍被以下内容引用：\n  - {0}\n\n删除后这些引用会失效（显示 Unspecified Function）。是否仍然删除？"),
+			FText::FromString(FString::Join(Referencers, TEXT("\n  - "))));
+		if (FMessageDialog::Open(EAppMsgType::YesNo, Warning) != EAppReturnType::Yes)
+		{
+			return;
+		}
+	}
+
+	// Delete the function and any dependency it brought in that nothing else uses, so the plugin
+	// folder is really clean (and a later import asks about the dependency again).
+	const int32 DeletedCount = MaterialFunctionLibraryDeps::DeleteLibraryFunctionWithUnusedDependencies(AssetName);
+	UE_LOG(LogTemp, Log, TEXT("[MFLRemove] Removed %d asset(s) named %s"), DeletedCount, *AssetName);
 
 	RefreshList();
 
+	// A stale row (the file was already removed by another editor or an earlier click) must not be
+	// reported as a failure: check the disk state instead of the delete count.
+	const bool bGone = !MaterialFunctionLibraryDeps::LibraryHasAssetNamed(AssetName);
+	const bool bDeleted = bGone || DeletedCount > 0;
+
 	StatusText = bDeleted
 		? FText::Format(LOCTEXT("RemovedStatus", "Removed {0} from the library"), FText::FromName(Item->AssetName))
-		: FText::Format(LOCTEXT("RemoveFailedStatus", "Could not remove {0}"), FText::FromName(Item->AssetName));
+		: FText::Format(LOCTEXT("RemoveFailedStatus", "Could not remove {0} (the file is in use, close the other editor and retry)"), FText::FromName(Item->AssetName));
 
 	FNotificationInfo Info(StatusText);
 	Info.ExpireDuration = 4.f;
@@ -396,17 +465,105 @@ void SMaterialFunctionLibraryPanel::RemoveFromLibrary(const TSharedPtr<FAssetDat
 void SMaterialFunctionLibraryPanel::ImportDroppedAssets(const TArray<FAssetData>& Assets)
 {
 	UEditorAssetLibrary::MakeDirectory(LibraryImportPath);
+	UE_LOG(LogTemp, Log, TEXT("[MFLImport] Drop received: %d asset(s)"), Assets.Num());
 
-	// Copy the dropped functions together with every material function they call, and re-point the
-	// calls at the new library copies. Otherwise the imported function would keep referencing the
-	// original project paths and show "Unspecified Function" in other projects.
 	TArray<FString> SourcePaths;
 	for (const FAssetData& SourceAsset : Assets)
 	{
-		SourcePaths.Add(SourceAsset.GetObjectPathString());
+		const FString PackagePath = SourceAsset.PackageName.ToString();
+		if (!PackagePath.IsEmpty())
+		{
+			SourcePaths.Add(PackagePath);
+			UE_LOG(LogTemp, Log, TEXT("[MFLImport] Source: %s"), *PackagePath);
+		}
 	}
 
-	const int32 ImportedCount = MaterialFunctionLibraryDeps::CopyWithDependencies(SourcePaths, LibraryImportPath, /*bLibraryDependenciesOnly=*/false);
+	if (SourcePaths.Num() == 0)
+	{
+		return;
+	}
+
+	// Which functions does the dropped content call that the library does not have yet?
+	const TArray<FString> Dependencies = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies(SourcePaths);
+	TArray<FString> MissingDependencies;
+	for (const FString& Dependency : Dependencies)
+	{
+		if (!MaterialFunctionLibraryDeps::LibraryHasAssetNamed(FPaths::GetBaseFilename(Dependency)))
+		{
+			MissingDependencies.Add(Dependency);
+		}
+	}
+
+	if (MissingDependencies.Num() == 0)
+	{
+		FinishImport(SourcePaths);
+		return;
+	}
+
+	// Defer the modal prompt out of Slate's drop handling; a dialog here leaves the drag state
+	// stuck and later drops are ignored.
+	PendingImportPaths = SourcePaths;
+	PendingMissingDependencies = MissingDependencies;
+	if (!ImportPromptTickerHandle.IsValid())
+	{
+		ImportPromptTickerHandle = FTSTicker::GetCoreTicker().AddTicker(
+			FTickerDelegate::CreateSP(this, &SMaterialFunctionLibraryPanel::TickProcessPendingImport), 0.0f);
+	}
+}
+
+void SMaterialFunctionLibraryPanel::ImportSelectedFromContentBrowser()
+{
+	TArray<FAssetData> SelectedAssets;
+	IContentBrowserSingleton::Get().GetSelectedAssets(SelectedAssets);
+
+	TArray<FAssetData> MaterialFunctions;
+	for (const FAssetData& AssetData : SelectedAssets)
+	{
+		if (IsMaterialFunctionAsset(AssetData))
+		{
+			MaterialFunctions.Add(AssetData);
+		}
+	}
+
+	if (MaterialFunctions.Num() == 0)
+	{
+		StatusText = LOCTEXT("NoBrowserSelection", "内容浏览器中没有选中材质函数");
+
+		FNotificationInfo Info(StatusText);
+		Info.ExpireDuration = 4.f;
+		FSlateNotificationManager::Get().AddNotification(Info);
+		return;
+	}
+
+	ImportDroppedAssets(MaterialFunctions);
+}
+
+bool SMaterialFunctionLibraryPanel::TickProcessPendingImport(float DeltaSeconds)
+{
+	ImportPromptTickerHandle.Reset();
+
+	TArray<FString> ToCopy = PendingImportPaths;
+	if (PendingMissingDependencies.Num() > 0)
+	{
+		const FText Message = FText::Format(
+			LOCTEXT("DependencyPromptImport", "选中的材质函数套用了以下函数，但插件库中还没有：\n  - {0}\n\n是否把它们一起添加到库？\n（选择“否”则只添加选中的函数，之后套用处会显示 Unspecified Function）"),
+			FText::FromString(MaterialFunctionLibraryDeps::DescribeAssetNames(PendingMissingDependencies)));
+		if (FMessageDialog::Open(EAppMsgType::YesNo, Message) == EAppReturnType::Yes)
+		{
+			ToCopy.Append(PendingMissingDependencies);
+		}
+	}
+
+	PendingImportPaths.Reset();
+	PendingMissingDependencies.Reset();
+	FinishImport(ToCopy);
+	return false;
+}
+
+void SMaterialFunctionLibraryPanel::FinishImport(const TArray<FString>& AssetPaths)
+{
+	const int32 ImportedCount = MaterialFunctionLibraryDeps::CopyExact(AssetPaths, LibraryImportPath);
+	UE_LOG(LogTemp, Log, TEXT("[MFLImport] Copied %d asset(s)"), ImportedCount);
 
 	RefreshList();
 
@@ -417,9 +574,428 @@ void SMaterialFunctionLibraryPanel::ImportDroppedAssets(const TArray<FAssetData>
 	FSlateNotificationManager::Get().AddNotification(Info);
 }
 
+bool SMaterialFunctionLibraryPanel::TickAutoRefresh(float DeltaSeconds)
+{
+	const int64 CurrentFingerprint = ComputeLibraryFingerprint();
+	if (CurrentFingerprint != LastLibraryFingerprint)
+	{
+		LastLibraryFingerprint = CurrentFingerprint;
+		RefreshList();
+		UE_LOG(LogTemp, Log, TEXT("[MFLPanel] Auto refresh: library changed on disk"));
+	}
+	return true;
+}
+
+bool SMaterialFunctionLibraryPanel::TickSelfTest(float DeltaSeconds)
+{
+	const FString Mode = SelfTestMode;
+	const TArray<FString> WatchedNames = { TEXT("323232"), TEXT("2323232") };
+	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] running mode='%s'"), *Mode);
+
+	if (Mode == TEXT("staletest"))
+	{
+		const TArray<FString> ProjectA = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("323232") });
+		const TArray<FString> ProjectB = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("2323232") });
+		if (ProjectA.Num() > 0)
+		{
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectA[0] }, LibraryImportPath);
+		}
+		if (ProjectB.Num() > 0)
+		{
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectB[0] }, LibraryImportPath);
+		}
+
+		// Simulate the file already gone (removed by another editor) but the row still clicked.
+		MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("323232"), TEXT("2323232") });
+		const int32 SecondAttempt = MaterialFunctionLibraryDeps::DeleteLibraryFunctionWithUnusedDependencies(TEXT("323232"));
+		const bool bStillThere = MaterialFunctionLibraryDeps::LibraryHasAssetNamed(TEXT("323232"));
+		UE_LOG(LogTemp, Log, TEXT("[MFLStale] secondAttempt=%d stillThere=%d -> treatedAsSuccess=%d"),
+			SecondAttempt, bStillThere ? 1 : 0, (!bStillThere || SecondAttempt > 0) ? 1 : 0);
+
+		RefreshList();
+		return false;
+	}
+
+	if (Mode == TEXT("objdel"))
+	{
+		const TArray<FString> ProjectA = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("323232") });
+		const TArray<FString> ProjectB = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("2323232") });
+		UE_LOG(LogTemp, Log, TEXT("[MFLObjDel] projectA=%d projectB=%d filesBefore=%d"),
+			ProjectA.Num(), ProjectB.Num(), MaterialFunctionLibraryDeps::CountLibraryFunctionFiles());
+
+		if (ProjectA.Num() > 0)
+		{
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectA[0] }, LibraryImportPath);
+		}
+		if (ProjectB.Num() > 0)
+		{
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectB[0] }, LibraryImportPath);
+		}
+
+		const FString LibraryA = TEXT("/MaterialFunctionLibrary/Functions/Imported/323232");
+		UObject* LoadedA = UEditorAssetLibrary::LoadAsset(LibraryA);
+		UObject* LoadedB = UEditorAssetLibrary::LoadAsset(TEXT("/MaterialFunctionLibrary/Functions/Imported/2323232"));
+		const FString FileA = FPackageName::LongPackageNameToFilename(LibraryA, FPackageName::GetAssetPackageExtension());
+		const bool bFileBefore = FPaths::FileExists(FileA);
+
+		const int32 RemovedCount = MaterialFunctionLibraryDeps::DeleteLibraryFunctionWithUnusedDependencies(TEXT("323232"));
+
+		const bool bFileAfter = FPaths::FileExists(FileA);
+		const bool bInnerLeft = MaterialFunctionLibraryDeps::LibraryHasAssetNamed(TEXT("2323232"));
+		UE_LOG(LogTemp, Log, TEXT("[MFLObjDel] loaded=%d/%d fileBefore=%d removed=%d fileAfter=%d innerLeft=%d filesAfter=%d"),
+			LoadedA ? 1 : 0, LoadedB ? 1 : 0, bFileBefore ? 1 : 0, RemovedCount,
+			bFileAfter ? 1 : 0, bInnerLeft ? 1 : 0, MaterialFunctionLibraryDeps::CountLibraryFunctionFiles());
+
+		RefreshList();
+		return false;
+	}
+
+	if (Mode == TEXT("cascade"))
+	{
+		TArray<FString> ProjectA = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("323232") });
+		ProjectA.Sort([](const FString& A, const FString& B)
+		{
+			return A.Contains(TEXT("DepTest")) && !B.Contains(TEXT("DepTest"));
+		});
+		const TArray<FString> ProjectB = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("2323232") });
+		if (ProjectA.Num() > 0 && ProjectB.Num() > 0)
+		{
+			for (int32 Round = 1; Round <= 3; ++Round)
+			{
+				MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("323232"), TEXT("2323232") });
+
+				// First add: A alone, then (like the prompt's "yes") B as well.
+				const TArray<FString> Deps = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies({ ProjectA[0] });
+				int32 Missing = 0;
+				for (const FString& Dependency : Deps)
+				{
+					if (!MaterialFunctionLibraryDeps::LibraryHasAssetNamed(FPaths::GetBaseFilename(Dependency)))
+					{
+						++Missing;
+					}
+				}
+				MaterialFunctionLibraryDeps::CopyExact({ ProjectA[0] }, LibraryImportPath);
+				MaterialFunctionLibraryDeps::CopyExact({ ProjectB[0] }, LibraryImportPath);
+				const int32 FilesAfterAdd = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+
+				// Remove A from the panel path: must also drop B because only A used it.
+				const int32 Removed = MaterialFunctionLibraryDeps::DeleteLibraryFunctionWithUnusedDependencies(TEXT("323232"));
+				const bool bInnerStillThere = MaterialFunctionLibraryDeps::LibraryHasAssetNamed(TEXT("2323232"));
+				const int32 FilesAfterDelete = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+
+				UE_LOG(LogTemp, Log, TEXT("[MFLCascade] round%d addMissing=%d filesAfterAdd=%d removed=%d innerLeft=%d filesAfterDelete=%d"),
+					Round, Missing, FilesAfterAdd, Removed, bInnerStillThere ? 1 : 0, FilesAfterDelete);
+			}
+		}
+		RefreshList();
+		return false;
+	}
+
+	if (Mode == TEXT("deletelocked"))
+	{
+		const TArray<FString> ProjectAssets = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("323232") });
+		if (ProjectAssets.Num() > 0)
+		{
+			MaterialFunctionLibraryDeps::CopyExact({ ProjectAssets[0] }, LibraryImportPath);
+		}
+
+		const FString LibraryFunction = TEXT("/MaterialFunctionLibrary/Functions/Imported/323232");
+		UObject* LoadedAsset = UEditorAssetLibrary::LoadAsset(LibraryFunction);
+		const FString PackageFile = FPackageName::LongPackageNameToFilename(LibraryFunction, FPackageName::GetAssetPackageExtension());
+		const bool bFileBefore = FPaths::FileExists(PackageFile);
+
+		const int32 DeletedCount = MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("323232") });
+		const bool bFileAfter = FPaths::FileExists(PackageFile);
+
+		UE_LOG(LogTemp, Log, TEXT("[MFLLocked] loaded=%d fileBefore=%d deleted=%d fileAfter=%d"),
+			LoadedAsset ? 1 : 0, bFileBefore ? 1 : 0, DeletedCount, bFileAfter ? 1 : 0);
+		RefreshList();
+		return false;
+	}
+
+
+	if (Mode == TEXT("deprepeat"))
+	{
+		const TArray<FString> BothNames = { TEXT("323232"), TEXT("2323232") };
+		TArray<FString> ProjectAssets = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed({ TEXT("323232") });
+		// Prefer the copy that lives next to its dependency so the call target resolves.
+		ProjectAssets.Sort([](const FString& A, const FString& B)
+		{
+			return A.Contains(TEXT("DepTest")) && !B.Contains(TEXT("DepTest"));
+		});
+		if (ProjectAssets.Num() == 0)
+		{
+			UE_LOG(LogTemp, Log, TEXT("[MFLDepRepeat] no project 323232 available"));
+			return false;
+		}
+		const TArray<FString> Source = { ProjectAssets[0] };
+
+		for (int32 Round = 1; Round <= 3; ++Round)
+		{
+			MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName(BothNames);
+			const bool bHasInner = MaterialFunctionLibraryDeps::LibraryHasAssetNamed(TEXT("2323232"));
+			const int32 FilesAfterDelete = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+
+			const TArray<FString> Deps = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies(Source);
+			int32 MissingCount = 0;
+			FString MissingList;
+			for (const FString& Dependency : Deps)
+			{
+				const FString Name = FPaths::GetBaseFilename(Dependency);
+				if (!MaterialFunctionLibraryDeps::LibraryHasAssetNamed(Name))
+				{
+					++MissingCount;
+					MissingList += (MissingList.IsEmpty() ? TEXT("") : TEXT(", ")) + Name;
+				}
+			}
+
+			MaterialFunctionLibraryDeps::CopyExact(Source, LibraryImportPath);
+			UE_LOG(LogTemp, Log, TEXT("[MFLDepRepeat] round%d hasInner=%d filesAfterDelete=%d deps=%d missing=%d [%s]"),
+				Round, bHasInner ? 1 : 0, FilesAfterDelete, Deps.Num(), MissingCount, *MissingList);
+		}
+
+		RefreshList();
+		return false;
+	}
+
+
+	if (Mode == TEXT("stress"))
+	{
+		const FString Inner = TEXT("/Game/TestDrag/2323232");
+		const FString Outer = TEXT("/Game/TestDrag/323232");
+		const FString LibImport = TEXT("/MaterialFunctionLibrary/Functions/Imported");
+		const int32 Baseline = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+
+		for (int32 Cycle = 1; Cycle <= 5; ++Cycle)
+		{
+			const int32 Imported = MaterialFunctionLibraryDeps::CopyExact({ Inner, Outer }, LibImport);
+			const int32 AfterImport = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+			const int32 Deleted = MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("2323232"), TEXT("323232") });
+			const int32 AfterDelete = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+			UE_LOG(LogTemp, Log, TEXT("[MFLStress] cycle%d baseline=%d imported=%d filesAfterImport=%d deleted=%d filesAfterDelete=%d"),
+				Cycle, Baseline, Imported, AfterImport, Deleted, AfterDelete);
+		}
+
+		// Final import + export: identity must survive all the delete/add cycles.
+		MaterialFunctionLibraryDeps::CopyExact({ Inner, Outer }, LibImport);
+		const FString FinalDest = TEXT("/Game/TestExportFinal");
+		UEditorAssetLibrary::MakeDirectory(FinalDest);
+		const int32 Exported = MaterialFunctionLibraryDeps::CopyExact({ LibImport / TEXT("323232") }, FinalDest);
+		if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+		{
+			AssetRegistry->ScanPathsSynchronous({ FinalDest }, /*bForceRescan=*/true);
+		}
+		if (UMaterialFunction* ExportedFunction = Cast<UMaterialFunction>(UEditorAssetLibrary::LoadAsset(FinalDest / TEXT("323232"))))
+		{
+			UE_LOG(LogTemp, Log, TEXT("[MFLStress] final exported=%d name=%s description=%s"),
+				Exported, *ExportedFunction->GetName(), *ExportedFunction->Description);
+		}
+
+		RefreshList();
+		return false;
+	}
+
+	if (Mode == TEXT("exportx3"))
+	{
+		const FString Source = TEXT("/MaterialFunctionLibrary/Functions/Imported/323232");
+		const FString Dest = TEXT("/Game/TestRepl");
+		UEditorAssetLibrary::MakeDirectory(Dest);
+
+		for (int32 Attempt = 1; Attempt <= 3; ++Attempt)
+		{
+			const int32 Copied = MaterialFunctionLibraryDeps::CopyExact({ Source }, Dest);
+			if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+			{
+				AssetRegistry->ScanPathsSynchronous({ Dest }, /*bForceRescan=*/true);
+			}
+
+			FString ExportedName = TEXT("<none>");
+			FString ExportedDescription;
+			if (UMaterialFunction* ExportedFunction = Cast<UMaterialFunction>(UEditorAssetLibrary::LoadAsset(Dest / TEXT("323232"))))
+			{
+				ExportedName = ExportedFunction->GetName();
+				ExportedDescription = ExportedFunction->Description;
+			}
+
+			TArray<FString> Files;
+			FPlatformFileManager::Get().GetPlatformFile().FindFilesRecursively(Files, *FPackageName::LongPackageNameToFilename(Dest, TEXT("")), TEXT(".uasset"));
+			UE_LOG(LogTemp, Log, TEXT("[MFLRepl] attempt%d copied=%d name=%s description=%s files=%d"),
+				Attempt, Copied, *ExportedName, *ExportedDescription, Files.Num());
+		}
+
+		RefreshList();
+		return false;
+	}
+
+	if (Mode == TEXT("roundtrip"))
+	{
+		const FString Inner = TEXT("/Game/TestDrag/2323232");
+		const FString Outer = TEXT("/Game/TestDrag/323232");
+		const FString LibImport = TEXT("/MaterialFunctionLibrary/Functions/Imported");
+		const FString ExportDest = TEXT("/Game/TestExport");
+
+		UEditorAssetLibrary::MakeDirectory(ExportDest);
+		const int32 Imported = MaterialFunctionLibraryDeps::CopyExact({ Inner, Outer }, LibImport);
+		UE_LOG(LogTemp, Log, TEXT("[MFLRoundTrip] imported=%d files=%d"), Imported, MaterialFunctionLibraryDeps::CountLibraryFunctionFiles());
+
+		const int32 Exported = MaterialFunctionLibraryDeps::CopyExact({ LibImport / TEXT("323232") }, ExportDest);
+		if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+		{
+			AssetRegistry->ScanPathsSynchronous({ ExportDest }, /*bForceRescan=*/true);
+		}
+
+		if (UMaterialFunction* ExportedFunction = Cast<UMaterialFunction>(UEditorAssetLibrary::LoadAsset(ExportDest / TEXT("323232"))))
+		{
+			UE_LOG(LogTemp, Log, TEXT("[MFLRoundTrip] exported=%d name=%s description=%s"),
+				Exported, *ExportedFunction->GetName(), *ExportedFunction->Description);
+		}
+		else
+		{
+			UE_LOG(LogTemp, Log, TEXT("[MFLRoundTrip] exported=%d but the exported asset did not load"), Exported);
+		}
+
+		RefreshList();
+		return false;
+	}
+
+
+	if (Mode == TEXT("export"))
+	{
+		const FString Source = TEXT("/MaterialFunctionLibrary/Functions/Imported/323232");
+		const FString Dest = TEXT("/Game/TestExport");
+		const int32 Copied = MaterialFunctionLibraryDeps::CopyExact({ Source }, Dest);
+		if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+		{
+			AssetRegistry->ScanPathsSynchronous({ Dest }, /*bForceRescan=*/true);
+		}
+
+		const FString PackageFile = FPackageName::LongPackageNameToFilename(Dest / TEXT("323232"), FPackageName::GetAssetPackageExtension());
+		const bool bOnDisk = FPaths::FileExists(PackageFile);
+		bool bRegistered = false;
+		if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+		{
+			const FAssetData Found = AssetRegistry->GetAssetByObjectPath(FSoftObjectPath(Dest / TEXT("323232.323232")));
+			bRegistered = Found.IsValid();
+		}
+		UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] export: copied=%d onDisk=%d registered=%d path=%s"),
+			Copied, bOnDisk ? 1 : 0, bRegistered ? 1 : 0, *PackageFile);
+
+		RefreshList();
+		return false;
+	}
+
+	// Cross-project scenarios: "import" copies the user's two functions into the library;
+	// "delete" removes them again (this is what another running editor must survive).
+	if (Mode == TEXT("import") || Mode == TEXT("importone") || Mode == TEXT("delete"))
+	{
+		if (Mode == TEXT("import") || Mode == TEXT("importone"))
+		{
+			const TArray<FString> ProjectAssets = MaterialFunctionLibraryDeps::FindProjectMaterialFunctionsNamed(WatchedNames);
+			// "importone" imports only the first watched function (323232) so its dependency stays out.
+			TArray<FString> ToImport;
+			for (const FString& ProjectAsset : ProjectAssets)
+			{
+				if (FPaths::GetBaseFilename(ProjectAsset).Equals(WatchedNames[0], ESearchCase::IgnoreCase))
+				{
+					ToImport.Add(ProjectAsset);
+					break;
+				}
+			}
+			if (ToImport.Num() == 0 && ProjectAssets.Num() > 0)
+			{
+				ToImport.Add(ProjectAssets[0]);
+			}
+			UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] import: found %d project asset(s), importing %d"), ProjectAssets.Num(), ToImport.Num());
+
+			// Dependency detection must find the functions these ones call (graph based).
+			const TArray<FString> Deps = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies(ToImport);
+			UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] import: deps=%d [%s]"), Deps.Num(), *FString::Join(Deps, TEXT(", ")));
+
+			const int32 Copied = MaterialFunctionLibraryDeps::CopyExact(ToImport, LibraryImportPath);
+			UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] import: copied=%d files=%d"), Copied, MaterialFunctionLibraryDeps::CountLibraryFunctionFiles());
+		}
+		else
+		{
+			const TArray<FString> Referencers = MaterialFunctionLibraryDeps::CollectExternalReferencers(WatchedNames);
+			UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] delete: referencers=%d [%s]"), Referencers.Num(), *FString::Join(Referencers, TEXT(", ")));
+			const int32 Deleted = MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName(WatchedNames);
+			UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] delete: deleted=%d files=%d"), Deleted, MaterialFunctionLibraryDeps::CountLibraryFunctionFiles());
+		}
+		RefreshList();
+		return false;
+	}
+	// Make sure the test assets exist on disk (created and saved by this test, not by the user).
+	auto EnsureTestAsset = [](const FString& Folder, const FString& Name) -> FString
+	{
+		const FString PackagePath = Folder / Name;
+		if (!UEditorAssetLibrary::DoesAssetExist(PackagePath))
+		{
+			FAssetToolsModule& AssetToolsModule = FModuleManager::LoadModuleChecked<FAssetToolsModule>(TEXT("AssetTools"));
+			if (UObject* NewAsset = AssetToolsModule.Get().CreateAsset(Name, Folder, UMaterialFunction::StaticClass(), nullptr))
+			{
+				UEditorAssetLibrary::SaveAsset(NewAsset->GetPathName(), false);
+			}
+		}
+		return PackagePath;
+	};
+
+	const FString TestA = EnsureTestAsset(TEXT("/Game/TestDrag"), TEXT("MF_SelfTestA"));
+	const FString TestB = EnsureTestAsset(TEXT("/Game/TestDrag"), TEXT("MF_SelfTestB"));
+
+	const TArray<FString> TwoAssets = { TestA, TestB };
+	const int32 Before = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+
+	// Step 0: importing the same functions twice must reuse them (no _1/_2 suffixes).
+	const int32 FirstPass = MaterialFunctionLibraryDeps::CopyExact(TwoAssets, LibraryImportPath);
+	const int32 AfterFirst = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+	const int32 SecondPass = MaterialFunctionLibraryDeps::CopyExact(TwoAssets, LibraryImportPath);
+	const int32 AfterSecond = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] step0 repeat import: %d->%d files, %d->%d files"), FirstPass, AfterFirst, SecondPass, AfterSecond);
+
+	const int32 Copied1 = MaterialFunctionLibraryDeps::CopyExact(TwoAssets, LibraryImportPath);
+	const int32 AfterCopy = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] step1 copy2 copied=%d files %d->%d"), Copied1, Before, AfterCopy);
+
+	const int32 DeletedCount = MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("MF_SelfTestA"), TEXT("MF_SelfTestB") });
+	const int32 AfterDelete = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] step2 deleted=%d files=%d"), DeletedCount, AfterDelete);
+
+	const TArray<FString> OneAsset = { TestA };
+	const int32 Copied2 = MaterialFunctionLibraryDeps::CopyExact(OneAsset, LibraryImportPath);
+	const int32 AfterReAdd = MaterialFunctionLibraryDeps::CountLibraryFunctionFiles();
+	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] step3 readd copied=%d files=%d"), Copied2, AfterReAdd);
+
+	MaterialFunctionLibraryDeps::DeleteLibraryAssetsByAssetName({ TEXT("MF_SelfTestA") });
+	UE_LOG(LogTemp, Log, TEXT("[MFLSelfTest] step4 cleanup files=%d"), MaterialFunctionLibraryDeps::CountLibraryFunctionFiles());
+
+	RefreshList();
+	return false;
+}
+
+int64 SMaterialFunctionLibraryPanel::ComputeLibraryFingerprint() const
+{
+	TArray<FString> Files;
+	FPlatformFileManager::Get().GetPlatformFile().FindFilesRecursively(Files, *(GetLibraryContentDir() / TEXT("Functions")), TEXT(".uasset"));
+	// Directory enumeration order is not stable; sort so the fingerprint only changes on real edits.
+	Files.Sort();
+
+	int64 Fingerprint = Files.Num();
+	for (const FString& File : Files)
+	{
+		const int64 FileSize = IFileManager::Get().FileSize(*File);
+		const FDateTime Timestamp = IFileManager::Get().GetTimeStamp(*File);
+		Fingerprint = HashCombine(Fingerprint, GetTypeHash(File));
+		Fingerprint = HashCombine(Fingerprint, GetTypeHash(FileSize));
+		Fingerprint = HashCombine(Fingerprint, GetTypeHash(Timestamp.GetTicks()));
+	}
+	return Fingerprint;
+}
+
 FReply SMaterialFunctionLibraryPanel::OnDragOver(const FGeometry& MyGeometry, const FDragDropEvent& DragDropEvent)
 {
-	if (DragDropEvent.GetOperationAs<FAssetDragDropOp>().IsValid())
+	// Accept every drag operation here so the panel never shows the "forbidden" cursor; OnDrop only
+	// imports material functions and ignores anything else.
+	if (DragDropEvent.GetOperation().IsValid())
 	{
 		return FReply::Handled();
 	}
@@ -428,23 +1004,46 @@ FReply SMaterialFunctionLibraryPanel::OnDragOver(const FGeometry& MyGeometry, co
 
 FReply SMaterialFunctionLibraryPanel::OnDrop(const FGeometry& MyGeometry, const FDragDropEvent& DropEvent)
 {
-	TSharedPtr<FAssetDragDropOp> AssetOperation = DropEvent.GetOperationAs<FAssetDragDropOp>();
-	if (!AssetOperation.IsValid())
-	{
-		return FReply::Unhandled();
-	}
+	UE_LOG(LogTemp, Log, TEXT("[MFLImport] OnDrop: operationValid=%d assetDragOp=%d contentDataOp=%d"),
+		DropEvent.GetOperation().IsValid() ? 1 : 0,
+		DropEvent.GetOperationAs<FAssetDragDropOp>().IsValid() ? 1 : 0,
+		DropEvent.GetOperationAs<FContentBrowserDataDragDropOp>().IsValid() ? 1 : 0);
 
 	TArray<FAssetData> MaterialFunctions;
-	for (const FAssetData& AssetData : AssetOperation->GetAssets())
+
+	if (const TSharedPtr<FAssetDragDropOp> AssetOperation = DropEvent.GetOperationAs<FAssetDragDropOp>())
 	{
-		if (IsMaterialFunctionAsset(AssetData))
+		for (const FAssetData& AssetData : AssetOperation->GetAssets())
 		{
-			MaterialFunctions.Add(AssetData);
+			UE_LOG(LogTemp, Log, TEXT("[MFLImport] Legacy asset: %s class=%s"), *AssetData.GetObjectPathString(), *AssetData.AssetClassPath.ToString());
+			if (IsMaterialFunctionAsset(AssetData))
+			{
+				MaterialFunctions.Add(AssetData);
+			}
 		}
 	}
 
 	if (MaterialFunctions.Num() == 0)
 	{
+		if (const TSharedPtr<FContentBrowserDataDragDropOp> DataOperation = DropEvent.GetOperationAs<FContentBrowserDataDragDropOp>())
+		{
+			for (const FContentBrowserItem& Item : DataOperation->GetDraggedFiles())
+			{
+				const FString PackagePath = NormalizePackagePath(Item.GetInternalPath().ToString());
+				UE_LOG(LogTemp, Log, TEXT("[MFLImport] Content data item: %s"), *PackagePath);
+
+				const FAssetData AssetData = ResolveAssetData(PackagePath);
+				if (AssetData.IsValid() && IsMaterialFunctionAsset(AssetData))
+				{
+					MaterialFunctions.Add(AssetData);
+				}
+			}
+		}
+	}
+
+	if (MaterialFunctions.Num() == 0)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[MFLImport] Drop contained no material functions"));
 		return FReply::Unhandled();
 	}
 

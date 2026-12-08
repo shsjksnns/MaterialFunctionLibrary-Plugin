@@ -1,23 +1,26 @@
 #include "MaterialFunctionLibraryUIModule.h"
 
-#include "SMaterialFunctionLibraryPanel.h"
 #include "MaterialFunctionLibraryDependencies.h"
 #include "MaterialFunctionLibraryDragDropOp.h"
+#include "SMaterialFunctionLibraryPanel.h"
 
 #include "ContentBrowserDelegates.h"
 #include "ContentBrowserModule.h"
-#include "Framework/Application/SlateApplication.h"
-#include "Framework/MultiBox/MultiBoxBuilder.h"
+#include "AssetRegistry/IAssetRegistry.h"
+#include "Containers/Ticker.h"
+#include "Framework/Docking/TabManager.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformMisc.h"
 #include "Interfaces/IPluginManager.h"
+#include "Misc/MessageDialog.h"
 #include "Styling/SlateBrush.h"
 #include "Styling/SlateStyle.h"
 #include "Styling/SlateStyleRegistry.h"
 #include "ToolMenus.h"
+#include "Widgets/Docking/SDockTab.h"
 #include "Widgets/Notifications/SNotificationList.h"
-#include "Widgets/SWindow.h"
 
 #define LOCTEXT_NAMESPACE "MaterialFunctionLibraryUI"
 
@@ -27,6 +30,7 @@ namespace
 {
 	const FName LibraryStyleSetName(TEXT("MaterialFunctionLibraryStyle"));
 	const FName LibraryIconName(TEXT("MaterialFunctionLibrary.OpenLibrary"));
+	const FName LibraryTabName(TEXT("MaterialFunctionLibraryPanel"));
 
 	FDelegateHandle LibraryDropHandle;
 	FDelegateHandle LibraryDragOverHandle;
@@ -43,23 +47,17 @@ namespace
 
 	bool HandleLibraryDrop(const FAssetViewDragAndDropExtender::FPayload& Payload)
 	{
-		UE_LOG(LogTemp, Log, TEXT("[MFLDrop] Drop: isLibraryDrag=%d paths=%d"),
-			IsLibraryDrag(Payload) ? 1 : 0, Payload.PackagePaths.Num());
-
 		if (!IsLibraryDrag(Payload) || Payload.PackagePaths.Num() == 0)
 		{
 			return false;
 		}
 
-		// PackagePaths holds the folder(s) currently shown by the Content Browser view that received the drop.
-		// Content Browser virtual paths carry the virtual mount root prefix ("/All"), so normalize it away
-		// before using the value as a real package path.
+		// Content Browser virtual paths carry the "/All" mount prefix; strip it to get a real path.
 		FString DestinationFolder = Payload.PackagePaths[0].ToString();
 		if (DestinationFolder.StartsWith(TEXT("/All/")))
 		{
 			DestinationFolder = DestinationFolder.RightChop(4);
 		}
-
 		if (!DestinationFolder.StartsWith(TEXT("/Game")))
 		{
 			UE_LOG(LogTemp, Warning, TEXT("[MFLDrop] Dropped outside project content: %s"), *DestinationFolder);
@@ -67,18 +65,64 @@ namespace
 		}
 
 		const TSharedPtr<FMaterialFunctionLibraryDragDropOp> Operation = StaticCastSharedPtr<FMaterialFunctionLibraryDragDropOp>(Payload.DragDropOp);
-		UE_LOG(LogTemp, Log, TEXT("[MFLDrop] Copying %d asset(s) to %s (with material function dependencies)"), Operation->PackagePaths.Num(), *DestinationFolder);
-		// Copy the functions plus the material functions they call (from the library) and re-point the
-		// calls at the new local copies, so nothing ends up as "Unspecified Function".
-		const int32 CopiedCount = MaterialFunctionLibraryDeps::CopyWithDependencies(Operation->PackagePaths, DestinationFolder, /*bLibraryDependenciesOnly=*/true);
+		const TArray<FString> Selected = Operation->PackagePaths;
+		const FString DestinationCopy = DestinationFolder;
 
-		FNotificationInfo Info(FText::Format(
-			LOCTEXT("CopiedStatus", "Copied {0} material function(s) to {1}"),
-			FText::AsNumber(CopiedCount), FText::FromString(DestinationFolder)));
-		Info.ExpireDuration = 4.f;
-		FSlateNotificationManager::Get().AddNotification(Info);
+		const TArray<FString> Dependencies = MaterialFunctionLibraryDeps::CollectMaterialFunctionDependencies(Selected);
+		TArray<FString> MissingDependencies;
+		for (const FString& Dependency : Dependencies)
+		{
+			if (!MaterialFunctionLibraryDeps::ProjectHasAssetNamed(FPaths::GetBaseFilename(Dependency)))
+			{
+				MissingDependencies.Add(Dependency);
+			}
+		}
 
-		return CopiedCount > 0;
+		auto DoCopy = [](const TArray<FString>& Paths, const FString& Dest)
+		{
+			const int32 CopiedCount = MaterialFunctionLibraryDeps::CopyExact(Paths, Dest);
+			UE_LOG(LogTemp, Log, TEXT("[MFLDrop] Copied %d asset(s) to %s"), CopiedCount, *Dest);
+
+			// The copies are written to disk directly, so the Content Browser only shows them after the
+			// asset registry rescans that folder. Do it here so they appear immediately.
+			if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+			{
+				AssetRegistry->ScanPathsSynchronous({ Dest }, /*bForceRescan=*/true);
+			}
+
+			FNotificationInfo Info(FText::Format(
+				LOCTEXT("CopiedStatus", "Copied {0} material function(s) to {1}"),
+				FText::AsNumber(CopiedCount), FText::FromString(Dest)));
+			Info.ExpireDuration = 4.f;
+			FSlateNotificationManager::Get().AddNotification(Info);
+		};
+
+		if (MissingDependencies.Num() == 0)
+		{
+			DoCopy(Selected, DestinationCopy);
+			return true;
+		}
+
+		// Defer the modal prompt: showing a dialog inside Slate's drop handling leaves the drag state
+		// stuck, which made later drags silently fail.
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda(
+			[Selected, MissingDependencies, DestinationCopy, DoCopy](float) -> bool
+			{
+				const FText Message = FText::Format(
+					LOCTEXT("DependencyPromptExport", "选中的材质函数套用了以下函数，但当前项目里没有：\n  - {0}\n\n是否把它们一起复制到 {1}？\n（选择“否”则只复制选中的函数，套用处会显示 Unspecified Function）"),
+					FText::FromString(MaterialFunctionLibraryDeps::DescribeAssetNames(MissingDependencies)),
+					FText::FromString(DestinationCopy));
+
+				TArray<FString> ToCopy = Selected;
+				if (FMessageDialog::Open(EAppMsgType::YesNo, Message) == EAppReturnType::Yes)
+				{
+					ToCopy.Append(MissingDependencies);
+				}
+				DoCopy(ToCopy, DestinationCopy);
+				return false;
+			}), 0.0f);
+
+		return true;
 	}
 }
 
@@ -95,17 +139,34 @@ void FMaterialFunctionLibraryUIModule::StartupModule()
 	StyleSet->Set(TEXT("MaterialFunctionLibrary.RowIcon"), new FSlateImageBrush(IconPath, FVector2D(16.f, 16.f)));
 	FSlateStyleRegistry::RegisterSlateStyle(*StyleSet);
 
+	// The panel is a dock tab inside the editor: it never covers the Content Browser and drag and
+	// drop from the Content Browser into it happens inside the same window.
+	FGlobalTabmanager::Get()
+		->RegisterNomadTabSpawner(LibraryTabName, FOnSpawnTab::CreateRaw(this, &FMaterialFunctionLibraryUIModule::SpawnLibraryTab))
+		.SetDisplayName(LOCTEXT("LibraryTabTitle", "Material Function Library"))
+		.SetTooltipText(LOCTEXT("LibraryTabTooltip", "Shared material function library"))
+		.SetIcon(FSlateIcon(LibraryStyleSetName, LibraryIconName))
+		.SetAutoGenerateMenuEntry(false);
+
 	UToolMenus::RegisterStartupCallback(FSimpleMulticastDelegate::FDelegate::CreateRaw(this, &FMaterialFunctionLibraryUIModule::RegisterMenus));
 
-	// Also reachable without the toolbar (diagnostics / automation).
+	// Verification hook: with MFL_SELFTEST set the panel opens automatically so the automated
+	// import/delete/re-import cycle in the panel can run. No effect in normal use.
+	if (!FPlatformMisc::GetEnvironmentVariable(TEXT("MFL_SELFTEST")).IsEmpty())
+	{
+		FTSTicker::GetCoreTicker().AddTicker(FTickerDelegate::CreateLambda([this](float) -> bool
+		{
+			OpenLibraryWindow();
+			return false;
+		}), 1.0f);
+	}
+
 	static FAutoConsoleCommand OpenLibraryCommand(
 		TEXT("MFLL.OpenLibrary"),
-		TEXT("Opens the Material Function Library panel."),
+		TEXT("Opens the Material Function Library tab."),
 		FConsoleCommandDelegate::CreateRaw(this, &FMaterialFunctionLibraryUIModule::OpenLibraryWindow));
 
-	// Register a Content Browser drop handler: dropping library assets on the asset view copies them
-	// into the folder currently shown (the Content Browser refuses to move engine content, so the
-	// plugin performs the copy itself).
+	// Content Browser drop handler for dragging library assets into the project.
 	FContentBrowserModule& ContentBrowserModule = FModuleManager::LoadModuleChecked<FContentBrowserModule>(TEXT("ContentBrowser"));
 	FAssetViewDragAndDropExtender Extender(
 		FAssetViewDragAndDropExtender::FOnDropDelegate::CreateStatic(&HandleLibraryDrop),
@@ -129,6 +190,15 @@ void FMaterialFunctionLibraryUIModule::StartupModule()
 	}
 }
 
+TSharedRef<SDockTab> FMaterialFunctionLibraryUIModule::SpawnLibraryTab(const FSpawnTabArgs& Args)
+{
+	return SNew(SDockTab)
+		.TabRole(ETabRole::NomadTab)
+		[
+			SNew(SMaterialFunctionLibraryPanel)
+		];
+}
+
 void FMaterialFunctionLibraryUIModule::RegisterMenus()
 {
 	FToolMenuOwnerScoped OwnerScoped(this);
@@ -146,55 +216,33 @@ void FMaterialFunctionLibraryUIModule::RegisterMenus()
 		TEXT("MaterialFunctionLibrary.Open"),
 		FUIAction(FExecuteAction::CreateRaw(this, &FMaterialFunctionLibraryUIModule::OpenLibraryWindow)),
 		LOCTEXT("OpenLibraryLabel", ""),
-		LOCTEXT("OpenLibraryTooltip", "Material Function Library: browse the shared material functions and drag them into your project."),
+		LOCTEXT("OpenLibraryTooltip", "Material Function Library: open the shared material function panel."),
 		FSlateIcon(LibraryStyleSetName, LibraryIconName));
 
 	Section.AddEntry(Entry);
+
+	// Also expose it in the 工具 (Tools) menu: useful for users and for automated verification.
+	if (UToolMenu* ToolsMenu = UToolMenus::Get()->ExtendMenu(TEXT("LevelEditor.MainMenu.Tools")))
+	{
+		FToolMenuSection& MenuSection = ToolsMenu->FindOrAddSection(TEXT("MaterialFunctionLibrary"));
+		MenuSection.AddMenuEntry(
+			"MaterialFunctionLibrary.OpenFromMenu",
+			LOCTEXT("OpenLibraryMenuLabel", "Material Function Library"),
+			LOCTEXT("OpenLibraryMenuTooltip", "Open the shared material function library panel."),
+			FSlateIcon(LibraryStyleSetName, LibraryIconName),
+			FUIAction(FExecuteAction::CreateRaw(this, &FMaterialFunctionLibraryUIModule::OpenLibraryWindow)));
+	}
 }
 
 void FMaterialFunctionLibraryUIModule::OpenLibraryWindow()
 {
-	// Reuse the already opened panel instead of creating duplicates on every toolbar click.
-	if (LibraryWindow.IsValid())
-	{
-		LibraryWindow.Pin()->ShowWindow();
-		LibraryWindow.Pin()->BringToFront(true);
-		return;
-	}
-
-	TSharedRef<SWindow> Window = SNew(SWindow)
-		.Title(LOCTEXT("LibraryWindowTitle", "Material Function Library"))
-		.ClientSize(FVector2D(560.f, 700.f))
-		.SupportsMaximize(true)
-		.SupportsMinimize(false)
-		.SizingRule(ESizingRule::UserSized);
-
-	Window->SetContent(SNew(SMaterialFunctionLibraryPanel));
-	Window->SetOnWindowClosed(FOnWindowClosed::CreateRaw(this, &FMaterialFunctionLibraryUIModule::HandleLibraryWindowClosed));
-	LibraryWindow = Window;
-
-	// Attach the panel as a native child window of the editor main window: it stays above the
-	// editor (it cannot slip behind the viewport) and follows the editor when it is minimized.
-	TSharedPtr<SWindow> ParentWindow = FSlateApplication::Get().GetActiveTopLevelWindow();
-	if (ParentWindow.IsValid() && ParentWindow != Window)
-	{
-		FSlateApplication::Get().AddWindowAsNativeChild(Window, ParentWindow.ToSharedRef());
-	}
-	else
-	{
-		FSlateApplication::Get().AddWindow(Window);
-	}
-
-	Window->BringToFront(true);
-}
-
-void FMaterialFunctionLibraryUIModule::HandleLibraryWindowClosed(const TSharedRef<SWindow>& ClosedWindow)
-{
-	LibraryWindow.Reset();
+	FGlobalTabmanager::Get()->TryInvokeTab(LibraryTabName);
 }
 
 void FMaterialFunctionLibraryUIModule::ShutdownModule()
 {
+	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(LibraryTabName);
+
 	UToolMenus::UnRegisterStartupCallback(this);
 	UToolMenus::UnregisterOwner(this);
 

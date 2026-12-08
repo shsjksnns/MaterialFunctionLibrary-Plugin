@@ -4,12 +4,13 @@
 #include "Modules/ModuleInterface.h"
 
 class FSlateStyleSet;
-class SWindow;
+class SDockTab;
+class FSpawnTabArgs;
 
 /**
  * Editor module for the Material Function Library UI plugin.
- * Adds a toolbar button to the level editor that opens a panel listing the
- * material functions stored in the engine-level MaterialFunctionLibrary content plugin.
+ * Registers a dock tab inside the level editor that lists the material functions stored in the
+ * engine-level MaterialFunctionLibrary content plugin, and a toolbar button that opens the tab.
  */
 class FMaterialFunctionLibraryUIModule : public IModuleInterface
 {
@@ -20,10 +21,7 @@ public:
 private:
 	void RegisterMenus();
 	void OpenLibraryWindow();
-	void HandleLibraryWindowClosed(const TSharedRef<SWindow>& ClosedWindow);
-
-	/** The one panel window; reused on every toolbar click so it never goes behind the editor. */
-	TWeakPtr<SWindow> LibraryWindow;
+	TSharedRef<SDockTab> SpawnLibraryTab(const FSpawnTabArgs& Args);
 
 	TSharedPtr<FSlateStyleSet> StyleSet;
 };

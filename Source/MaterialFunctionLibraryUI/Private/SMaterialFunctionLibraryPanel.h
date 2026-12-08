@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "AssetRegistry/AssetData.h"
+#include "Containers/Ticker.h"
 #include "Widgets/SCompoundWidget.h"
 
 template <typename ItemType> class SListView;
@@ -37,9 +38,23 @@ private:
 	void HandleDoubleClick(TSharedPtr<FAssetData> Item);
 	void RemoveFromLibrary(const TSharedPtr<FAssetData>& Item);
 	void ImportDroppedAssets(const TArray<FAssetData>& Assets);
+	void ImportSelectedFromContentBrowser();
+	void FinishImport(const TArray<FString>& AssetPaths);
+	bool TickProcessPendingImport(float DeltaSeconds);
+	bool TickSelfTest(float DeltaSeconds);
 	FText GetStatusText() const;
+
+	/** Polls the library folder so functions added by another project show up automatically. */
+	bool TickAutoRefresh(float DeltaSeconds);
+	int64 ComputeLibraryFingerprint() const;
 
 	TArray<TSharedPtr<FAssetData>> Items;
 	TSharedPtr<SListView<TSharedPtr<FAssetData>>> ListView;
 	FText StatusText;
+	FTSTicker::FDelegateHandle AutoRefreshTickerHandle;
+	mutable int64 LastLibraryFingerprint = 0;
+	FString SelfTestMode;
+	TArray<FString> PendingImportPaths;
+	TArray<FString> PendingMissingDependencies;
+	FTSTicker::FDelegateHandle ImportPromptTickerHandle;
 };

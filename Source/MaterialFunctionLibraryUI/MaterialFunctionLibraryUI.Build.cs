@@ -19,6 +19,7 @@ public class MaterialFunctionLibraryUI : ModuleRules
 			"AssetRegistry",
 			"AssetTools",
 			"ContentBrowser",
+			"ContentBrowserData",
 			"Projects",
 			"EditorStyle",
 			"EditorScriptingUtilities"
